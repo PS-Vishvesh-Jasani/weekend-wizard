@@ -1,18 +1,20 @@
 # 🧙‍♂️ Weekend Wizard
 
-Weekend Wizard is a **CLI-based AI agent** that plans cozy weekend ideas using **tool-calling (MCP)** and a **planner → executor** architecture. It runs locally using **Ollama** (with Mistral 7B) and can call tools like weather lookup, book recommendations, jokes, dog pictures, and trivia.
+Weekend Wizard is a **CLI-based AI agent** that plans cozy weekend ideas using **tool-calling (MCP)** in a **single, bounded agent loop**. It runs locally using **Ollama** (with Mistral 7B) and can call tools like weather lookup, book recommendations, jokes, dog pictures, and trivia.
 
-This project demonstrates a **robust agent loop** that avoids common LLM failures (like partial outputs such as `1`) by separating planning from execution.
+This project demonstrates an agent loop that handles common LLM failures: malformed replies, repeated tool calls, and answers made up without calling a tool.
 
 ---
 
 ## ✨ Features
 
 - Interactive CLI agent
-- Planner → Executor design (stable on small models)
+- Single agent loop, limited to 12 steps per request
 - Tool calling via MCP (Model Context Protocol)
 - Local LLM execution using Ollama
-- Defensive JSON parsing and retries
+- Structured JSON replies, with one retry that keeps the full conversation
+- Final answer checked against all tool results
+- Warning when something you asked for was not looked up
 
 Available tools (from `server_fun.py`):
 - `get_weather(lat, lon)`
@@ -28,10 +30,13 @@ Available tools (from `server_fun.py`):
 ```
 weekend-wizard/
 │
-├── agent_fun.py        # Main CLI agent (planner + executor)
+├── agent_fun.py        # Main CLI agent (agent loop)
 ├── server_fun.py       # MCP tool server (defines tools)
+├── test_agent_fun.py   # Unit tests
+├── requirements.txt    # Python dependencies
 ├── README.md           # Project documentation
-└── .venv/              # (optional) virtual environment
+├── Screenshots/        # Example runs
+└── .venv/              # (optional) virtual environment, not committed
 ```
 
 ---
@@ -40,14 +45,14 @@ weekend-wizard/
 
 - **Python 3.10+** (tested with Python 3.13)
 - **Ollama** installed and running
-- Internet connection (for OpenLibrary & weather APIs)
-      
+- Internet connection (for the weather, book, joke, dog and trivia APIs)
+
 ---
 
 ## 🧠 LLM Setup (Ollama)
 
 1. Install Ollama from:
-   
+
    https://ollama.com
 
 2. Pull the required model:
@@ -65,6 +70,8 @@ weekend-wizard/
 ---
 
 ## 🐍 Python Setup
+
+Run these commands from the project folder.
 
 ### 1️⃣ Create a virtual environment (recommended)
 
@@ -103,8 +110,10 @@ python agent_fun.py
 ### Specify a custom tool server file (optional)
 
 ```bash
-python agent_fun.py server_fun.py
+python agent_fun.py path/to/my_server.py
 ```
+
+The agent reads the tool list from the server, so custom tools are described to the model automatically.
 
 Once running, you’ll see:
 
@@ -118,48 +127,69 @@ Then interact with the agent:
 You: I want 2 book ideas about mystery
 ```
 
-Example output:
+Example output (the wording will vary):
 
 ```
 🔧 LLM called tool: book_recs
-Agent:
-1) The Hound of the Baskervilles – Arthur Conan Doyle
-2) The Girl with the Dragon Tattoo – Stieg Larsson
+Agent: Try The Mysterious Affair at Styles (1920) or A Caribbean Mystery (1964), both by Agatha Christie.
 ```
+
+To try several tools at once:
+
+```
+You: Plan a cozy Saturday in New York at (40.7128, -74.0060). Include the current weather, 2 book ideas about mystery, one joke, and a dog pic.
+```
+
+Weather needs coordinates, not just a city name.
 
 Type `exit` or `quit` to stop.
 
 ---
 
+## 🧪 Tests
+
+The tests use scripted model replies, so they need neither Ollama nor the internet:
+
+```bash
+python -m unittest -v
+```
+
+---
+
 ## 🧩 How It Works (High Level)
 
-1. **User input** goes to the planner LLM
-2. Planner decides:
-   - Which tool to call
-   - With what arguments
-3. MCP server executes the tool
-4. Tool result is sent back to the LLM
-5. LLM formats a final natural-language answer
+1. The system prompt lists the tools the MCP server reports
+2. The LLM replies with one JSON object: a tool call or a final answer
+3. The MCP server executes the tool, and the result goes back to the LLM
+4. Steps 2 and 3 repeat, for up to 12 model steps
+5. If the LLM tries to answer without calling a tool the request clearly needs, it is sent back to call it
+6. The LLM checks its final answer against all tool results before it is shown
+7. Code adds back any image link or requested book the LLM left out
 
-This design prevents:
-- Partial outputs (`1`, `ok`, etc.)
-- Invalid JSON crashes
-- Infinite tool loops
+This design handles:
+- Malformed replies: one retry, then a clear message
+- Repeated tool calls: the tool is not run again, and the LLM is told to use the result it has
+- Tool or Ollama errors: the user gets a message and the session continues
+- Missing lookups: the answer ends with a "Not looked up" warning
 
 ---
 
 ## 🛠 Troubleshooting
 
-### ❌ Agent responds with `1`
+### ❌ "Something went wrong, so I couldn't answer that"
 
-- Ensure you are using the **planner → executor version** of `agent_fun.py`
-- Set Ollama temperature to `0.0`
-- Confirm `mistral:7b` is installed
+- Read the error at the end of the message
+- Check that Ollama is running and that `ollama list` shows `mistral:7b`
 
-### ❌ JSON errors
+### ❌ "Not looked up, so don't rely on it"
 
-- Do not modify the SYSTEM prompt unless you understand the agent contract
-- Ensure tools return valid JSON-serializable objects
+- The model skipped that tool, or the tool failed
+- Check your internet connection, then ask again or ask for one thing at a time
+
+### ❌ "Model returned invalid output repeatedly"
+
+- Try rewording the request
+- To try another model, change `MODEL` at the top of `agent_fun.py`
 
 ### ❌ Tool not found
 
@@ -170,7 +200,7 @@ This design prevents:
 
 ## 🚀 Next Ideas
 
-- Add memory (conversation state)
+- Remember conversations between sessions
 - Add tool usage tracing/logging
 - Upgrade to multi-agent planner + critic
 - Swap Mistral for a larger model (13B+) for better reasoning
@@ -182,4 +212,3 @@ This design prevents:
 This project is for learning and experimentation purposes.
 
 Happy hacking! 🎉
-

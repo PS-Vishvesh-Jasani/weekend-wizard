@@ -1,207 +1,350 @@
 import asyncio
 import json
+import re
 import sys
 from typing import Dict, Any, List
 from contextlib import AsyncExitStack
+from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from ollama import chat
-import time
 
-SYSTEM = (
+MODEL = "mistral:7b"
+MAX_STEPS = 12  # room for all five tools, plus being sent back for skipped ones
+DEFAULT_SERVER = Path(__file__).resolve().parent / "server_fun.py"
+
+SYSTEM_INTRO = (
     "You are a cheerful weekend helper.\n"
     "You can call MCP tools.\n\n"
-
     "AVAILABLE TOOLS (ONLY THESE TOOLS EXIST):\n"
+)
 
-    "1) book_recs(topic: string, limit: number)\n"
-    "   - Use when the user asks for book ideas, book recommendations, reading suggestions, or books by topic.\n"
-
-    "2) get_weather(lat: number, lon: number)\n"
-    "   - Use ONLY when the user asks for current weather or temperature at a specific location.\n"
-    "   - Latitude and longitude MUST be provided.\n"
-
-    "3) random_joke()\n"
-    "   - Use when the user asks for a joke or something funny.\n"
-
-    "4) random_dog()\n"
-    "   - Use when the user asks for a dog picture or dog image.\n"
-
-    "5) trivia()\n"
-    "   - Use when the user asks for a trivia question or quiz.\n\n"
-
+SYSTEM_RULES = (
     "TOOL USAGE RULES:\n"
     "- Never invent or assume tools that are not listed above.\n"
-    "- If the user asks for book ideas, YOU MUST call book_recs.\n"
+    "- If a tool covers what the user asks for, YOU MUST call it.\n"
     "- If a required argument is missing, ask the user for it instead of guessing.\n"
-    "- Call at most ONE tool per response.\n\n"
+    "- Call at most ONE tool per response.\n"
+    "- If the request needs several tools, call them one after another BEFORE the final answer.\n"
+    "- Never make up anything a tool can look up. Use tool results only.\n\n"
 
     "RESPONSE FORMAT RULES:\n"
     "- When calling a tool, respond with EXACTLY ONE valid JSON object:\n"
     "  {\"action\": \"<tool_name>\", \"args\": {...}}\n"
     "- When finished, respond with EXACTLY ONE valid JSON object:\n"
     "  {\"action\": \"final\", \"answer\": \"...\"}\n"
+    "- The answer must be a friendly plain-language string, not raw tool data.\n"
     "- Never output text outside JSON.\n"
     "- Never output multiple JSON objects.\n"
     "- No markdown.\n"
 )
 
+
+def build_system_prompt(tools) -> str:
+    """Describe the tools the connected server really has, built-in or custom."""
+    lines = []
+    for i, tool in enumerate(tools, 1):
+        schema = tool.inputSchema or {}
+        required = schema.get("required", [])
+        params = ", ".join(
+            f"{name}: {spec.get('type', 'any')}{'' if name in required else ' (optional)'}"
+            for name, spec in schema.get("properties", {}).items()
+        )
+        description = " ".join((tool.description or "").split())
+        lines.append(f"{i}) {tool.name}({params})\n   - {description}\n")
+    return SYSTEM_INTRO + "".join(lines) + "\n" + SYSTEM_RULES
+
+
 # -------------------- LLM Helpers --------------------
 
-def extract_json(text: str):
-    if not text or not text.strip():
-        raise json.JSONDecodeError("Empty response", text, 0)
-
-    text = text.strip()
-    decoder = json.JSONDecoder()
-    obj, idx = decoder.raw_decode(text)
-
-    if not isinstance(obj, dict):
-        raise json.JSONDecodeError("JSON is not an object", text, 0)
-
+def extract_json(text: str) -> Dict[str, Any]:
+    """Return the first JSON object in text, ignoring code fences or chatter around it."""
+    start = (text or "").find("{")
+    if start == -1:
+        raise json.JSONDecodeError("No JSON object found", text or "", 0)
+    obj, _ = json.JSONDecoder().raw_decode(text, start)
     return obj
 
 
-def llm_json(messages: List[Dict[str, str]]) -> Dict[str, Any]:
-    """
-    Calls the LLM and ensures a structured JSON response.
-    Returns a dict with at least an "action" key.
-    Handles numbers, lists, malformed JSON, and retries once if needed.
-    """
-    # -------------------- Step 1: Initial call --------------------
-    resp = chat(
-        model="mistral:7b",
-        messages=messages,
-        options={"temperature": 0.0},
-    )
-    content = resp["message"]["content"]
+def check_decision(data: Dict[str, Any], actions: List[str]) -> str:
+    """Return what is wrong with the model's decision, or "" if it is usable."""
+    if data.get("action") not in actions:
+        return f'"action" must be one of {actions}'
+    if data["action"] == "final":
+        answer = data.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            return '"answer" must be a non-empty string'
+    elif not isinstance(data.get("args", {}), dict):
+        return '"args" must be an object'
+    return ""
 
-    # -------------------- Step 2: Try parsing JSON --------------------
-    try:
-        data = extract_json(content)
-    except json.JSONDecodeError:
-        # Ask model to strictly return JSON
-        fix = chat(
-            model="mistral:7b",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Return EXACTLY one JSON object with this schema:\n"
-                        '{"action": "final", "answer": "<string>"}\n'
-                        "No other output."
-                    ),
-                },
-                {"role": "user", "content": messages[-1]["content"]},
-            ],
-            options={"temperature": 0},
+
+def llm_json(messages: List[Dict[str, str]], actions: List[str]) -> Dict[str, Any]:
+    """
+    Ask the LLM for its next action, limited to the given action names.
+    An unusable reply is retried once with the whole conversation, so the
+    model can still choose a tool instead of being pushed into a guess.
+    """
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": actions},
+            "args": {"type": "object"},
+            "answer": {"type": "string"},
+        },
+        "required": ["action"],
+    }
+    attempt = list(messages)
+
+    for _ in range(2):
+        resp = chat(
+            model=MODEL,
+            messages=attempt,
+            format=schema,
+            options={"temperature": 0.0},
         )
+        content = resp["message"]["content"] or ""
 
         try:
-            data = extract_json(fix["message"]["content"])
-        except json.JSONDecodeError:
-            return {
-                "action": "final",
-                "answer": "⚠️ Model returned invalid output repeatedly."
-            }
+            data = extract_json(content)
+            problem = check_decision(data, actions)
+        except json.JSONDecodeError as e:
+            problem = f"not a valid JSON object ({e.msg})"
 
-    # -------------------- Step 3: Handle scalar responses --------------------
-    if isinstance(data, (int, float, str)):
-        retry = chat(
-            model="mistral:7b",
-            messages=[
-                {"role": "system", "content": SYSTEM},
-                {"role": "system", "content": (
-                    "You MUST respond with a valid JSON object. Numbers or single tokens are invalid. "
-                    "If the user asks for book ideas, call book_recs(topic, limit)."
-                )},
-                *messages,
-            ],
-            options={"temperature": 0},
-        )
-        try:
-            data = extract_json(retry["message"]["content"])
-        except json.JSONDecodeError:
-            return {"action": "final", "answer": "⚠️ Model could not produce valid JSON. Please try again."}
+        if not problem:
+            return data
 
-    # -------------------- Step 4: Handle lists as multi-step plans --------------------
-    if isinstance(data, list):
-        return {
-            "action": "plan",
-            "steps": data
-        }
+        attempt = messages + [
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": (
+                f"That reply was unusable: {problem}. "
+                "Reply again with exactly one JSON object: a tool call or a final answer."
+            )},
+        ]
 
-    # -------------------- Step 5: Handle anything not dict --------------------
-    if not isinstance(data, dict):
-        return {
-            "action": "final",
-            "answer": str(data)
-        }
-
-    # -------------------- Step 6: Defensive recovery (dict missing action) --------------------
-    if "action" not in data:
-        return {
-            "action": "final",
-            "answer": data.get("message", str(data))
-        }
-
-    # -------------------- Step 7: Extra sanity check --------------------
-    if not isinstance(data, dict):
-        return {
-            "action": "final",
-            "answer": "⚠️ Model failed to return valid JSON. Please try again."
-        }
-
-    # -------------------- Step 8: Return clean JSON --------------------
-    return data
+    return {
+        "action": "final",
+        "answer": "⚠️ Model returned invalid output repeatedly. Please try again.",
+    }
 
 
-def reflect_answer(answer: str, tool_context: str = "") -> str:
+def reflect_answer(question: str, answer: str, tool_context: str) -> str:
+    """Check the answer against every tool result from this turn."""
     reflect = chat(
-        model="mistral:7b",
+        model=MODEL,
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "Check the answer against the tool result below.\n"
-                    "Reply with ONLY one of the following:\n"
-                    "1) looks good\n"
-                    "2) a corrected final answer\n"
-                    "Do NOT add anything else."
+                    "Check a draft answer against the user's request and the tool results.\n"
+                    'If it is correct, reply {"ok": true}.\n'
+                    'If not, reply {"ok": false, "answer": "<full corrected answer>"}.\n'
+                    "Use only facts from the tool results, and keep every correct part of the draft."
                 ),
             },
-            {"role": "system", "content": tool_context},
-            {"role": "user", "content": answer},
+            {"role": "user", "content": (
+                f"Request:\n{question}\n\n"
+                f"Tool results:\n{tool_context}\n\n"
+                f"Draft answer:\n{answer}"
+            )},
         ],
+        format={
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}, "answer": {"type": "string"}},
+            "required": ["ok"],
+        },
         options={"temperature": 0},
     )
 
-    content = reflect["message"]["content"].strip().lower()
-
-    normalized = content.lstrip("0123456789). ").strip()
-
-    if normalized == "looks good":
+    try:
+        review = extract_json(reflect["message"]["content"])
+    except json.JSONDecodeError:
         return answer
 
-    return reflect["message"]["content"].strip()
+    corrected = review.get("answer")
+    if review.get("ok") is False and isinstance(corrected, str) and corrected.strip():
+        return corrected.strip()
+    return answer
 
 
 # -------------------- Tool Helpers --------------------
 
 def format_tool_result(result) -> str:
-    if result.content:
-        return json.dumps(
-            [c.model_dump() for c in result.content],
-            ensure_ascii=False,
-            indent=2,
-        )
-    return result.model_dump_json(indent=2)
+    """Return the tool's own text, without the MCP wrapper around it."""
+    if not result.content:
+        return "(no result)"
+    return "\n".join(
+        c.text if c.type == "text" else c.model_dump_json() for c in result.content
+    )
+
+
+def restore_image_links(answer: str, tool_context: str) -> str:
+    """Put back image links the model dropped or replaced with "[dog image URL]"."""
+    links = re.findall(r"https?://[^\s\"'<>]+\.(?:jpe?g|png|gif|webp)", tool_context, re.IGNORECASE)
+    placeholder = re.compile(r"\[[^\[\]]*\b(?:url|link|image|picture|photo)\b[^\[\]]*\](?!\()", re.IGNORECASE)
+    for link in dict.fromkeys(links):
+        if link in answer:
+            continue
+        answer, replaced = placeholder.subn(lambda _: link, answer, count=1)
+        if not replaced:
+            answer += f"\nPicture: {link}"
+    return answer
+
+
+NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def restore_books(question: str, answer: str, result_text: str) -> str:
+    """Add books that book_recs found if the answer has fewer than the user asked for."""
+    try:
+        books = [b for b in json.loads(result_text)["results"] if b.get("title")]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return answer  # an error message, or a custom server's own format
+
+    # "2 book ideas", "two mystery books"; without a number, expect at least one
+    match = re.search(r"\b(\d+|one|two|three|four|five)\s+(?:\w+\s+){0,2}books?\b", question.lower())
+    wanted = 1
+    if match:
+        wanted = NUMBER_WORDS.get(match[1]) or int(match[1])
+
+    def plain(text: str) -> str:
+        return text.casefold().replace("’", "'")
+
+    missing = [b for b in books if plain(b["title"]) not in plain(answer)]
+    shortfall = wanted - (len(books) - len(missing))
+    if shortfall <= 0 or not missing:
+        return answer
+    extra = ", ".join(f"'{b['title']}' by {b.get('author', 'Unknown')}" for b in missing[:shortfall])
+    return f"{answer}\nAlso from the book search: {extra}"
+
+
+def expected_tools(text: str) -> List[str]:
+    """
+    Tools the user's message clearly calls for, found by keyword. This is plain
+    code on purpose: the model cannot be trusted to notice its own guesses.
+    """
+    t = text.lower()
+    expected = []
+    # Weather needs coordinates; without them the model should ask for them.
+    if re.search(r"\b(weather|temperature|forecast)\b", t) and re.search(
+        r"-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?", t
+    ):
+        expected.append("get_weather")
+    if re.search(r"\bbooks?\b", t):
+        expected.append("book_recs")
+    if re.search(r"\bjokes?\b", t):
+        expected.append("random_joke")
+    if re.search(r"\b(dogs?|pupp(y|ies))\b", t) and re.search(
+        r"\b(pics?|pictures?|photos?|images?)\b", t
+    ):
+        expected.append("random_dog")
+    if re.search(r"\b(trivia|quiz)\b", t):
+        expected.append("trivia")
+    return expected
 
 
 # -------------------- Main Agent Loop --------------------
 
+async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str) -> str:
+    """Handle one user message and always return an answer to show."""
+    history.append({"role": "user", "content": user})
+
+    seen_calls = set()
+    called_tools = set()  # includes calls that failed
+    tool_payloads: List[str] = []
+    book_result = ""
+    pending = [t for t in expected_tools(user) if t in tool_index]
+    all_actions = [*tool_index, "final"]
+    actions = all_actions
+    reminded_for: List[str] = []
+    answer = None
+
+    for _ in range(MAX_STEPS):  # bounded reasoning loop
+        decision = llm_json(history, actions)
+        actions = all_actions
+
+        if decision["action"] == "final":
+            uncalled = [t for t in pending if t not in called_tools]
+            if uncalled and uncalled != reminded_for:
+                # The model is answering without looking things up. Send it back,
+                # again if needed, for as long as each reminder gets a tool called.
+                reminded_for = uncalled
+                # Tools without required inputs can always be called, so allow
+                # nothing else next. Others may need a question to the user first.
+                actions = [
+                    t for t in uncalled
+                    if tool_index[t] and not (tool_index[t].inputSchema or {}).get("required")
+                ] or all_actions
+                history.append({"role": "assistant", "content": json.dumps(decision)})
+                history.append({"role": "user", "content": (
+                    f"You have not called these tools yet: {', '.join(uncalled)}. "
+                    "Do not guess. Call the next one now."
+                )})
+                continue
+            answer = decision["answer"]
+            break
+
+        tname = decision["action"]
+        args = decision.get("args", {})
+        history.append({
+            "role": "assistant",
+            "content": json.dumps({"action": tname, "args": args}),
+        })
+
+        call_sig = (tname, json.dumps(args, sort_keys=True))
+        if call_sig in seen_calls:
+            history.append({"role": "user", "content": (
+                f"You already called `{tname}` with those arguments. "
+                "Use that result: call a different tool or give the final answer."
+            )})
+            continue
+        seen_calls.add(call_sig)
+        called_tools.add(tname)
+
+        print(f"\n🔧 LLM called tool: {tname}")
+
+        try:
+            result = await session.call_tool(tname, args)
+            payload = f"Tool `{tname}` returned:\n{format_tool_result(result)}"
+            failed = result.isError
+            if tname == "book_recs" and not failed:
+                book_result = format_tool_result(result)
+        except Exception as e:
+            payload = f"Tool `{tname}` failed: {e}"
+            failed = True
+        tool_payloads.append(payload)
+
+        if not failed and tname in pending:
+            pending.remove(tname)
+
+        # Sent as "user" so the newest message is always a user turn;
+        # some chat templates drop system text placed after one.
+        history.append({"role": "user", "content": payload})
+
+    if answer is None:  # out of steps: answer from what we have
+        history.append({"role": "user", "content": (
+            "No more tool calls are allowed. Give the final answer using only "
+            "the tool results above, and say what is missing."
+        )})
+        answer = llm_json(history, ["final"])["answer"]
+
+    if tool_payloads:
+        tool_context = "\n\n".join(tool_payloads)
+        answer = reflect_answer(user, answer, tool_context)
+        # The model's own check misses these, so they are fixed in code.
+        answer = restore_image_links(answer, tool_context)
+        if book_result:
+            answer = restore_books(user, answer, book_result)
+
+    if pending:
+        answer += f"\n⚠️ Not looked up, so don't rely on it: {', '.join(pending)}"
+
+    history.append({"role": "assistant", "content": answer})
+    return answer
+
+
 async def main():
-    server_path = sys.argv[1] if len(sys.argv) > 1 else "server_fun.py"
+    server_path = sys.argv[1] if len(sys.argv) > 1 else str(DEFAULT_SERVER)
 
     exit_stack = AsyncExitStack()
     try:
@@ -231,77 +374,21 @@ async def main():
         print("Connected tools:", list(tool_index.keys()))
 
         history: List[Dict[str, str]] = [
-            {"role": "system", "content": SYSTEM}
+            {"role": "system", "content": build_system_prompt(tools)}
         ]
 
         while True:
             user = input("\nYou: ").strip()
-            # start_time = time.time()
             if not user or user.lower() in {"exit", "quit"}:
                 break
 
-            history.append({"role": "user", "content": user})
-
-            seen_calls = set()
-
-            last_tool_payload = ''
-
-            for _ in range(4):  # bounded reasoning loop
-                decision = llm_json(history)
-
-                if decision["action"] not in tool_index and decision["action"] != "final":
-                    print(f"\n⚠️ LLM tried unknown tool: {decision['action']}")
-                    history.append({
-                        "role": "assistant",
-                        "content": "⚠️ Invalid tool requested by model."
-                    })
-                    break
-
-                if decision["action"] == "final":
-                    answer = decision.get("answer", "")
-
-                    if last_tool_payload:   # 👈 ADD THIS
-                        answer = reflect_answer(answer, last_tool_payload)
-
-                    print("Agent:", answer)
-                    history.append({"role": "assistant", "content": answer})
-                    # print(time.time()-start_time)
-                    break
-
-                tname = decision["action"]
-                args = decision.get("args", {})
-
-                call_sig = (tname, json.dumps(args, sort_keys=True))
-                if call_sig in seen_calls:
-                    history.append({
-                        "role": "assistant",
-                        "content": "(tool call repeated; stopping)"
-                    })
-                    break
-                seen_calls.add(call_sig)
-
-                if tname not in tool_index:
-                    history.append({
-                        "role": "assistant",
-                        "content": f"(unknown tool {tname})"
-                    })
-                    continue
-                
-                print(f"\n🔧 LLM called tool: {tname}")
-
-                result = await session.call_tool(tname, args)
-                payload = format_tool_result(result)
-
-                last_tool_payload = payload
-
-                history.append({
-                    "role": "system",
-                    "content": (
-                        f"Tool `{tname}` returned the following result:\n"
-                        f"{payload}"
-                    )
-                })
-
+            turn_start = len(history)
+            try:
+                answer = await run_turn(session, tool_index, history, user)
+            except Exception as e:
+                del history[turn_start:]  # drop the half-finished turn
+                answer = f"⚠️ Something went wrong, so I couldn't answer that: {e}"
+            print("Agent:", answer)
 
     finally:
         await exit_stack.aclose()
