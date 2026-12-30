@@ -164,7 +164,8 @@ python -m unittest -v
 4. Steps 2 and 3 repeat, for up to 12 model steps
 5. If the LLM tries to answer without calling a tool the request clearly needs, it is sent back to call it
 6. The LLM checks its final answer against all tool results before it is shown
-7. Code adds back any image link or requested book the LLM left out
+7. Code blocks weather lookups with coordinates the user did not type, so the LLM has to ask for them
+8. Code adds back any image link or requested book the LLM left out
 
 This design handles:
 - Malformed replies: one retry, then a clear message
