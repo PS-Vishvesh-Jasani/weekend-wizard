@@ -1,8 +1,10 @@
 import asyncio
 import json
+import random
 import re
 import sys
-from typing import Dict, Any, List
+from datetime import datetime
+from typing import Dict, Any, List, Optional
 from contextlib import AsyncExitStack
 from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
@@ -233,6 +235,88 @@ def coordinates_given(args: Dict[str, Any], history: List[Dict[str, str]]) -> bo
     return all(any(abs(w - n) < 0.01 for n in numbers) for w in wanted)
 
 
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def weather_day_note(question: str, result_text: str) -> str:
+    """Return a note if the user asked about another day, as the tool only knows the weather now."""
+    try:
+        today = datetime.fromisoformat(json.loads(result_text)["local_time"]).weekday()
+    except (ValueError, TypeError, KeyError):
+        today = None  # a custom server's own format
+
+    asked = re.findall(rf"\b(tomorrow|weekend|next week|{'|'.join(DAYS)})\b", question.lower())
+    for day in asked:
+        if day in DAYS and DAYS.index(day) == today:
+            continue
+        if day == "weekend" and today in (5, 6):
+            continue
+        name = day.capitalize() if day in DAYS else "the weekend" if day == "weekend" else day
+        now = f" ({DAYS[today].capitalize()})" if today is not None else ""
+        return f"\nℹ️ The weather is for right now{now}, not a forecast for {name}."
+    return ""
+
+
+# -------------------- Trivia --------------------
+# The model never sees the question or its answer, so it cannot give them away.
+
+def make_quiz(result_text: str) -> Optional[Dict[str, Any]]:
+    """Turn a trivia result into a quiz with shuffled options, or None if it isn't one."""
+    try:
+        data = json.loads(result_text)
+        options = [data["correct_answer"], *data["incorrect_answers"]]
+        quiz = {"question": data["question"], "answer": data["correct_answer"], "options": options}
+    except (ValueError, TypeError, KeyError):
+        return None
+    random.shuffle(options)
+    return quiz
+
+
+def remove_model_trivia(answer: str) -> str:
+    """Drop any trivia the model wrote itself: it is made up, and the real question follows."""
+    kept = []
+    after_trivia = False
+    for sentence in re.findall(r".+?(?:[.!?](?=\s)|\n|$)\s*", answer, re.DOTALL):
+        about_trivia = re.search(r"\b(trivia|quiz)\b", sentence, re.IGNORECASE)
+        # its question, options or answer may come as separate sentences
+        continues = after_trivia and (
+            sentence.rstrip().endswith("?")
+            or re.search(r"(?:^|\s)[A-Da-d1-4][).]\s", sentence)
+            or re.search(r"\banswer is\b", sentence, re.IGNORECASE)
+        )
+        after_trivia = bool(about_trivia or continues)
+        if not after_trivia:
+            kept.append(sentence)
+    return "".join(kept).strip() or "Here's your trivia question:"
+
+
+def show_quiz(quiz: Dict[str, Any]) -> str:
+    lines = [f"{letter}) {option}" for letter, option in zip("ABCDEFGH", quiz["options"])]
+    return "\n".join([f"❓ {quiz['question']}", *lines, "What's your guess?"])
+
+
+def mark_guess(quiz: Dict[str, Any], user: str) -> str:
+    """Return the verdict if the message is a guess or gives up, or "" if it is something else."""
+    text = user.casefold().strip()
+    options = quiz["options"]
+    letter = re.fullmatch(r"\W*(?:option\s+)?([a-h])\W*", text)
+    if letter:
+        index = ord(letter[1]) - ord("a")
+        guesses = options[index:index + 1]
+    else:
+        guesses = [o for o in options if o.casefold() == text]
+        if not guesses and not expected_tools(user):
+            guesses = [o for o in options if re.search(rf"(?<!\w){re.escape(o.casefold())}(?!\w)", text)]
+
+    if len(guesses) == 1:
+        if guesses[0] == quiz["answer"]:
+            return f"✅ Correct! It's {quiz['answer']}."
+        return f"❌ Not quite. The answer is {quiz['answer']}."
+    if re.search(r"\b(give up|no idea|don'?t know|the answer|reveal)\b", text.replace("’", "'")):
+        return f"The answer is {quiz['answer']}."
+    return ""
+
+
 def expected_tools(text: str) -> List[str]:
     """
     Tools the user's message clearly calls for, found by keyword. This is plain
@@ -260,14 +344,37 @@ def expected_tools(text: str) -> List[str]:
 
 # -------------------- Main Agent Loop --------------------
 
-async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str) -> str:
-    """Handle one user message and always return an answer to show."""
+async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str,
+                   state: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Handle one user message and always return an answer to show.
+    state carries the open trivia question from one message to the next.
+    """
+    state = {} if state is None else state
+
+    if state.get("quiz"):
+        verdict = mark_guess(state["quiz"], user)
+        if verdict:
+            state["quiz"] = None
+            history.append({"role": "user", "content": user})
+            history.append({"role": "assistant", "content": verdict})
+            return verdict
+
+    # "48.85, 2.35" answers the agent's own question, so keep the day asked about before it
+    weather_question = user
+    if not re.search(r"[a-z]{3}", user.lower()):
+        earlier = [m["content"] for m in history
+                   if m["role"] == "user" and not m["content"].startswith(("Tool `", "You "))]
+        weather_question = " ".join([*earlier[-1:], user])
+
     history.append({"role": "user", "content": user})
 
     seen_calls = set()
     called_tools = set()  # includes calls that failed
     tool_payloads: List[str] = []
     book_result = ""
+    weather_result = ""
+    new_quiz = None
     pending = [t for t in expected_tools(user) if t in tool_index]
     all_actions = [*tool_index, "final"]
     actions = all_actions
@@ -333,6 +440,15 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
             failed = result.isError
             if tname == "book_recs" and not failed:
                 book_result = format_tool_result(result)
+            if tname == "get_weather" and not failed:
+                weather_result = format_tool_result(result)
+            if tname == "trivia" and not failed:
+                new_quiz = make_quiz(format_tool_result(result)) or new_quiz
+                if new_quiz:
+                    payload = (
+                        "Tool `trivia` returned a question. The app shows it to the user below "
+                        "your answer, so do not write a trivia question yourself."
+                    )
         except Exception as e:
             payload = f"Tool `{tname}` failed: {e}"
             failed = True
@@ -356,9 +472,18 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
         tool_context = "\n\n".join(tool_payloads)
         answer = reflect_answer(user, answer, tool_context)
         # The model's own check misses these, so they are fixed in code.
+        if new_quiz:
+            answer = remove_model_trivia(answer)
         answer = restore_image_links(answer, tool_context)
         if book_result:
             answer = restore_books(user, answer, book_result)
+
+    if weather_result:
+        answer += weather_day_note(weather_question, weather_result)
+
+    if new_quiz:
+        state["quiz"] = new_quiz
+        answer += "\n" + show_quiz(new_quiz)
 
     if pending:
         answer += f"\n⚠️ Not looked up, so don't rely on it: {', '.join(pending)}"
@@ -400,6 +525,7 @@ async def main():
         history: List[Dict[str, str]] = [
             {"role": "system", "content": build_system_prompt(tools)}
         ]
+        state: Dict[str, Any] = {}
 
         while True:
             user = input("\nYou: ").strip()
@@ -408,7 +534,7 @@ async def main():
 
             turn_start = len(history)
             try:
-                answer = await run_turn(session, tool_index, history, user)
+                answer = await run_turn(session, tool_index, history, user, state)
             except Exception as e:
                 del history[turn_start:]  # drop the half-finished turn
                 answer = f"⚠️ Something went wrong, so I couldn't answer that: {e}"

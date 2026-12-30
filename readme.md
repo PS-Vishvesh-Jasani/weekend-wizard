@@ -15,6 +15,7 @@ This project demonstrates an agent loop that handles common LLM failures: malfor
 - Structured JSON replies, with one retry that keeps the full conversation
 - Final answer checked against all tool results
 - Warning when something you asked for was not looked up
+- Trivia you can guess: the answer stays hidden until you reply
 
 Available tools (from `server_fun.py`):
 - `get_weather(lat, lon)`
@@ -140,7 +141,7 @@ To try several tools at once:
 You: Plan a cozy Saturday in New York at (40.7128, -74.0060). Include the current weather, 2 book ideas about mystery, one joke, and a dog pic.
 ```
 
-Weather needs coordinates, not just a city name.
+Weather needs coordinates, not just a city name, and covers current conditions only.
 
 Type `exit` or `quit` to stop.
 
@@ -165,7 +166,8 @@ python -m unittest -v
 5. If the LLM tries to answer without calling a tool the request clearly needs, it is sent back to call it
 6. The LLM checks its final answer against all tool results before it is shown
 7. Code blocks weather lookups with coordinates the user did not type, so the LLM has to ask for them
-8. Code adds back any image link or requested book the LLM left out
+8. Code adds back any image link or requested book the LLM left out, and says so if you asked for another day's weather
+9. For trivia, code shows the question and marks the guess; the LLM never sees either
 
 This design handles:
 - Malformed replies: one retry, then a clear message

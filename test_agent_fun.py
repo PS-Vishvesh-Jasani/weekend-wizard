@@ -130,12 +130,71 @@ class CoordinatesGivenTests(unittest.TestCase):
         self.assertFalse(agent.coordinates_given({}, [{"role": "user", "content": "1, 2"}]))
 
 
+class WeatherDayNoteTests(unittest.TestCase):
+    def test_note_only_for_another_day(self):
+        tuesday, saturday = "2026-12-29T08:45", "2027-01-02T08:45"
+        for question, now, expected in (
+            ("Plan my Saturday", tuesday, "(Tuesday), not a forecast for Saturday"),
+            ("Weather tomorrow?", saturday, "not a forecast for tomorrow"),
+            ("Ideas for the weekend", tuesday, "not a forecast for the weekend"),
+            ("Plan my Saturday", saturday, ""),
+            ("Ideas for the weekend", saturday, ""),
+            ("Weather now?", tuesday, ""),
+        ):
+            with self.subTest(question=question, now=now):
+                note = agent.weather_day_note(question, json.dumps({"local_time": now}))
+                self.assertIn(expected, note)
+                self.assertEqual(bool(note), bool(expected))
+        self.assertIn("Saturday", agent.weather_day_note("Plan my Saturday", "plain text"))
+
+
+TRIVIA = json.dumps({"question": "Capital of Australia?", "correct_answer": "Canberra",
+                     "incorrect_answers": ["Sydney", "Melbourne", "Perth"]})
+
+
+class QuizTests(unittest.TestCase):
+    QUIZ = {"question": "Capital of Australia?", "answer": "Canberra",
+            "options": ["Sydney", "Canberra", "Perth", "Melbourne"]}
+
+    def test_marks_guesses(self):
+        for guess, expected in (
+            ("b", "Correct"), ("B)", "Correct"), ("canberra", "Correct"), ("Is it Canberra?", "Correct"),
+            ("A", "Not quite"), ("I think Sydney", "Not quite"),
+            ("I give up", "The answer is Canberra"), ("I don’t know", "The answer is Canberra"),
+            ("H", ""), ("Sydney or Perth?", ""), ("hello", ""), ("Tell me a joke about Sydney", ""),
+        ):
+            with self.subTest(guess=guess):
+                verdict = agent.mark_guess(self.QUIZ, guess)
+                self.assertIn(expected, verdict)
+                self.assertEqual(bool(verdict), bool(expected))
+
+    def test_removes_trivia_written_by_the_model(self):
+        plan = "It's a chilly day in New York! Let's plan a cozy day indoors."
+        for answer, expected in (
+            # the first two are real mistral:7b replies
+            ("What is the correct answer to the trivia question you just received?",
+             "Here's your trivia question:"),
+            (plan + " Here's a trivia question to keep your mind warm: What is the name of the first "
+             "living being to orbit Earth? A) Laika B) Trakker C) Sputnik D) Rover", plan),
+            (plan + " Time for trivia! Who was first in orbit?\nA) Laika\nB) Rover\nThe answer is Laika. "
+             "Enjoy your day!", plan + " Enjoy your day!"),
+            (plan, plan),
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(agent.remove_model_trivia(answer), expected)
+
+    def test_other_formats_are_not_a_quiz(self):
+        for text in ("plain text", "[]", "{}", '{"error": "no trivia"}'):
+            with self.subTest(text=text):
+                self.assertIsNone(agent.make_quiz(text))
+
+
 class RunTurnTests(unittest.IsolatedAsyncioTestCase):
     TOOLS = {n: None for n in ("get_weather", "book_recs", "random_joke", "random_dog", "trivia")}
 
-    async def turn(self, user, replies, session=None):
+    async def turn(self, user, replies, session=None, history=None, state=None):
         self.session = session or FakeSession()
-        self.history = [{"role": "system", "content": "rules"}]
+        self.history = history or [{"role": "system", "content": "rules"}]
         self.requests = []
         self.allowed = []
         script = iter(replies)
@@ -149,7 +208,7 @@ class RunTurnTests(unittest.IsolatedAsyncioTestCase):
             return {"message": {"content": reply if isinstance(reply, str) else json.dumps(reply)}}
 
         with patch.object(agent, "chat", chat), patch("builtins.print"):
-            return await agent.run_turn(self.session, self.TOOLS, self.history, user)
+            return await agent.run_turn(self.session, self.TOOLS, self.history, user, state)
 
     async def test_four_tools_then_answer(self):
         answer = await self.turn(
@@ -194,6 +253,31 @@ class RunTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer, "Which coordinates?")
         self.assertEqual(self.session.calls, [])
         self.assertEqual(self.allowed[1], ["final"])
+
+    async def test_trivia_answer_is_hidden_until_the_guess(self):
+        state = {}
+        answer = await self.turn(
+            "Trivia please", [tool("trivia"), final("Here you go!"), {"ok": True}],
+            FakeSession(TRIVIA), state=state)
+        self.assertIn("Capital of Australia?", answer)
+        self.assertNotIn("Canberra", str(self.requests))  # never sent to the model
+        verdict = await self.turn("Canberra", [], history=self.history, state=state)
+        self.assertIn("Correct", verdict)
+        self.assertIsNone(state["quiz"])
+
+    async def test_other_messages_leave_the_quiz_open(self):
+        state = {"quiz": QuizTests.QUIZ}
+        self.assertEqual(await self.turn("hello", [final("hi")], state=state), "hi")
+        self.assertTrue(state["quiz"])
+
+    async def test_day_is_remembered_when_coordinates_come_later(self):
+        history = [{"role": "system", "content": "rules"},
+                   {"role": "user", "content": "Weather in Paris on Saturday?"},
+                   {"role": "assistant", "content": "Which coordinates?"}]
+        answer = await self.turn(
+            "48.85, 2.35", [tool("get_weather", lat=48.85, lon=2.35), final("Rain."), {"ok": True}],
+            FakeSession(json.dumps({"local_time": "2026-12-29T08:45"})), history=history)
+        self.assertIn("not a forecast for Saturday", answer)
 
     async def test_repeated_guess_is_flagged(self):
         answer = await self.turn("Tell me a joke", [final("made up"), final("made up")])
