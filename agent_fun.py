@@ -218,6 +218,21 @@ def restore_books(question: str, answer: str, result_text: str) -> str:
     return f"{answer}\nAlso from the book search: {extra}"
 
 
+def coordinates_given(args: Dict[str, Any], history: List[Dict[str, str]]) -> bool:
+    """True if the user typed these coordinates, rather than the model supplying them."""
+    typed = " ".join(
+        m["content"] for m in history
+        if m["role"] == "user" and not m["content"].startswith("Tool `")
+    )
+    numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", typed)]
+    try:
+        # abs() because "74.0 W" is typed without a minus sign
+        wanted = [abs(float(args["lat"])), abs(float(args["lon"]))]
+    except (KeyError, TypeError, ValueError):
+        return False
+    return all(any(abs(w - n) < 0.01 for n in numbers) for w in wanted)
+
+
 def expected_tools(text: str) -> List[str]:
     """
     Tools the user's message clearly calls for, found by keyword. This is plain
@@ -290,6 +305,15 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
             "role": "assistant",
             "content": json.dumps({"action": tname, "args": args}),
         })
+
+        if tname == "get_weather" and not coordinates_given(args, history):
+            # The model guesses these despite the prompt, so allow only a reply next.
+            history.append({"role": "user", "content": (
+                "Tool `get_weather` was not run, because the user has not given coordinates. "
+                "Ask the user for the latitude and longitude."
+            )})
+            actions = ["final"]
+            continue
 
         call_sig = (tname, json.dumps(args, sort_keys=True))
         if call_sig in seen_calls:

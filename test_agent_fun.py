@@ -114,6 +114,22 @@ class RestoreBooksTests(unittest.TestCase):
                 self.assertEqual(agent.restore_books("2 books", "hi", text), "hi")
 
 
+class CoordinatesGivenTests(unittest.TestCase):
+    def test_only_typed_coordinates_count(self):
+        for role, text, lat, lon, expected in (
+            ("user", "Weather at (40.7128, -74.0060)?", 40.7128, -74.006, True),
+            ("user", "Weather at 40.7 N 74.0 W?", 40.7, -74.0, True),
+            ("user", "Weather in Paris?", 48.8567, 2.3508, False),
+            ("user", "Weather at 48.8567?", 48.8567, 2.3508, False),
+            ("user", "Tool `x` returned: 48.8567 2.3508", 48.8567, 2.3508, False),
+            ("assistant", "48.8567, 2.3508", 48.8567, 2.3508, False),
+        ):
+            with self.subTest(text=text):
+                history = [{"role": role, "content": text}]
+                self.assertEqual(agent.coordinates_given({"lat": lat, "lon": lon}, history), expected)
+        self.assertFalse(agent.coordinates_given({}, [{"role": "user", "content": "1, 2"}]))
+
+
 class RunTurnTests(unittest.IsolatedAsyncioTestCase):
     TOOLS = {n: None for n in ("get_weather", "book_recs", "random_joke", "random_dog", "trivia")}
 
@@ -170,6 +186,14 @@ class RunTurnTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.allowed[1], ["random_joke"])
             await self.turn("Any good books?", [final("x"), final("Which topic?")])
             self.assertIn("final", self.allowed[1])
+
+    async def test_guessed_coordinates_are_not_used(self):
+        answer = await self.turn(
+            "What's the weather in Paris?",
+            [tool("get_weather", lat=48.8567, lon=2.3508), final("Which coordinates?")])
+        self.assertEqual(answer, "Which coordinates?")
+        self.assertEqual(self.session.calls, [])
+        self.assertEqual(self.allowed[1], ["final"])
 
     async def test_repeated_guess_is_flagged(self):
         answer = await self.turn("Tell me a joke", [final("made up"), final("made up")])
