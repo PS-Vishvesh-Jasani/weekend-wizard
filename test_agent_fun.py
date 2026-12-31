@@ -118,7 +118,17 @@ class CoordinatesGivenTests(unittest.TestCase):
     def test_only_typed_coordinates_count(self):
         for role, text, lat, lon, expected in (
             ("user", "Weather at (40.7128, -74.0060)?", 40.7128, -74.006, True),
+            ("user", "Weather at (40.7128, -74.0060)?", 40.7128, 74.006, False),   # wrong sign
+            ("user", "Weather at (40.7128, -74.0060)?", -40.7128, -74.006, False),
+            ("user", "Weather at (40.7128, -74.0060)?", -74.006, 40.7128, False),  # swapped
             ("user", "Weather at 40.7 N 74.0 W?", 40.7, -74.0, True),
+            ("user", "Weather at 40.7 N 74.0 W?", 40.7, 74.0, False),
+            ("user", "Weather at 40.7° N, 74.0° W?", 40.7, -74.0, True),
+            ("user", "Weather at 33.9 S, 18.4 E?", -33.9, 18.4, True),
+            ("user", "Weather at lat 40.7, lon -74.0?", 40.7, -74.0, True),
+            ("user", "Weather at longitude -74.0 and latitude 40.7?", 40.7, -74.0, True),
+            ("user", "2 books, and weather at 40.7 −74.0", 40.7, -74.0, True),
+            ("user", "Weather on December 31, 2026?", 31, 2026, False),
             ("user", "Weather in Paris?", 48.8567, 2.3508, False),
             ("user", "Weather at 48.8567?", 48.8567, 2.3508, False),
             ("user", "Tool `x` returned: 48.8567 2.3508", 48.8567, 2.3508, False),
@@ -128,6 +138,26 @@ class CoordinatesGivenTests(unittest.TestCase):
                 history = [{"role": role, "content": text}]
                 self.assertEqual(agent.coordinates_given({"lat": lat, "lon": lon}, history), expected)
         self.assertFalse(agent.coordinates_given({}, [{"role": "user", "content": "1, 2"}]))
+
+
+class ExpectedToolsTests(unittest.TestCase):
+    def test_wording(self):
+        for text, expected in (
+            ("What's the weather in Paris?", ["get_weather"]),
+            ("Is it raining in Paris?", ["get_weather"]),
+            ("How cold is it in Oslo?", ["get_weather"]),
+            ("Recommend a mystery novel", ["book_recs"]),
+            ("Suggest something good to read", ["book_recs"]),
+            ("What should I read next?", ["book_recs"]),
+            ("A book about the weather", ["book_recs"]),
+            ("hello", []),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(agent.expected_tools(text), expected)
+
+    def test_counts_novels(self):
+        result = json.dumps({"results": [{"title": "One", "author": "A"}, {"title": "Two", "author": "B"}]})
+        self.assertIn("'Two' by B", agent.restore_books("2 mystery novels", "Try One.", result))
 
 
 class WeatherDayNoteTests(unittest.TestCase):
@@ -190,7 +220,9 @@ class QuizTests(unittest.TestCase):
 
 
 class RunTurnTests(unittest.IsolatedAsyncioTestCase):
-    TOOLS = {n: None for n in ("get_weather", "book_recs", "random_joke", "random_dog", "trivia")}
+    TOOLS = {n: None for n in ("book_recs", "random_joke", "random_dog", "trivia")}
+    TOOLS["get_weather"] = NS(inputSchema={
+        "properties": {"lat": {"type": "number"}, "lon": {"type": "number"}}, "required": ["lat", "lon"]})
 
     async def turn(self, user, replies, session=None, history=None, state=None):
         self.session = session or FakeSession()
@@ -249,10 +281,57 @@ class RunTurnTests(unittest.IsolatedAsyncioTestCase):
     async def test_guessed_coordinates_are_not_used(self):
         answer = await self.turn(
             "What's the weather in Paris?",
-            [tool("get_weather", lat=48.8567, lon=2.3508), final("Which coordinates?")])
-        self.assertEqual(answer, "Which coordinates?")
+            [tool("get_weather", lat=48.8567, lon=2.3508)])
+        self.assertEqual(answer, agent.ASK_COORDINATES)
         self.assertEqual(self.session.calls, [])
-        self.assertEqual(self.allowed[1], ["final"])
+
+    async def test_made_up_weather_is_replaced(self):
+        answer = await self.turn("What's the weather in Paris?", [final("It is 21C and sunny")])
+        self.assertEqual(answer, agent.ASK_COORDINATES)
+
+    async def test_made_up_weather_in_a_longer_answer_is_flagged(self):
+        for replies in (
+            [tool("random_joke"), final("Ha! It is 21C."), {"ok": True}],
+            [tool("get_weather", lat=48.8, lon=2.3), final("x"), tool("random_joke"),
+             final("Ha! It is 21C."), {"ok": True}],
+        ):
+            with self.subTest(replies=replies):
+                answer = await self.turn("A joke and the weather in Paris", replies)
+                self.assertIn("Ignore any weather above", answer)
+                self.assertIn(agent.ASK_COORDINATES, answer)
+
+    async def test_failed_weather_lookup_shows_no_weather(self):
+        answer = await self.turn(
+            "Weather at 48.85, 2.35?",
+            [tool("get_weather", lat=48.85, lon=2.35), final("It is 21C and sunny"), {"ok": True}],
+            FakeSession("503", is_error=True))
+        self.assertNotIn("21C", answer)
+        self.assertIn("couldn't look up", answer)
+
+    async def test_changed_coordinates_are_corrected(self):
+        for lat, lon in ((40.7128, 74.006), (-74.006, 40.7128)):
+            with self.subTest(lat=lat, lon=lon):
+                answer = await self.turn(
+                    "Weather at (40.7128, -74.0060)?",
+                    [tool("get_weather", lat=lat, lon=lon), tool("get_weather", lat=40.7128, lon=-74.006),
+                     final("Cold."), {"ok": True}])
+                self.assertEqual(answer, "Cold.")
+                self.assertEqual(self.session.calls, ["get_weather"])
+                self.assertIn("lat 40.7128, lon -74.006", self.requests[1][-1])
+
+    async def test_made_up_novel_is_flagged(self):
+        answer = await self.turn("Recommend a mystery novel", [final("Try X"), final("Try X")])
+        self.assertIn("Not looked up", answer)
+
+    async def test_custom_weather_tool_runs_without_coordinates(self):
+        tools = {"get_weather": NS(inputSchema={
+            "properties": {"city": {"type": "string"}}, "required": ["city"]})}
+        with patch.object(self, "TOOLS", tools):
+            answer = await self.turn(
+                "What's the weather in Paris?",
+                [tool("get_weather", city="Paris"), final("Rainy."), {"ok": True}])
+        self.assertEqual(answer, "Rainy.")
+        self.assertEqual(self.session.calls, ["get_weather"])
 
     async def test_trivia_answer_is_hidden_until_the_guess(self):
         state = {}
@@ -271,13 +350,19 @@ class RunTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state["quiz"])
 
     async def test_day_is_remembered_when_coordinates_come_later(self):
-        history = [{"role": "system", "content": "rules"},
-                   {"role": "user", "content": "Weather in Paris on Saturday?"},
-                   {"role": "assistant", "content": "Which coordinates?"}]
+        state = {}
+        await self.turn("Weather in Paris on Saturday?", [final("Sunny")], state=state)
         answer = await self.turn(
             "48.85, 2.35", [tool("get_weather", lat=48.85, lon=2.35), final("Rain."), {"ok": True}],
-            FakeSession(json.dumps({"local_time": "2026-12-29T08:45"})), history=history)
+            FakeSession(json.dumps({"local_time": "2026-12-29T08:45"})), history=self.history, state=state)
         self.assertIn("not a forecast for Saturday", answer)
+
+    async def test_made_up_weather_after_giving_coordinates_is_replaced(self):
+        state = {}
+        await self.turn("Weather in Paris?", [final("Sunny")], state=state)
+        answer = await self.turn("48.85, 2.35", [final("Sunny"), final("Sunny")],
+                                 history=self.history, state=state)
+        self.assertNotIn("Sunny", answer)
 
     async def test_repeated_guess_is_flagged(self):
         answer = await self.turn("Tell me a joke", [final("made up"), final("made up")])

@@ -4,7 +4,7 @@ import random
 import re
 import sys
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from contextlib import AsyncExitStack
 from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
@@ -203,8 +203,8 @@ def restore_books(question: str, answer: str, result_text: str) -> str:
     except (ValueError, TypeError, KeyError, AttributeError):
         return answer  # an error message, or a custom server's own format
 
-    # "2 book ideas", "two mystery books"; without a number, expect at least one
-    match = re.search(r"\b(\d+|one|two|three|four|five)\s+(?:\w+\s+){0,2}books?\b", question.lower())
+    # "2 book ideas", "two mystery novels"; without a number, expect at least one
+    match = re.search(r"\b(\d+|one|two|three|four|five)\s+(?:\w+\s+){0,2}(?:books?|novels?)\b", question.lower())
     wanted = 1
     if match:
         wanted = NUMBER_WORDS.get(match[1]) or int(match[1])
@@ -220,19 +220,67 @@ def restore_books(question: str, answer: str, result_text: str) -> str:
     return f"{answer}\nAlso from the book search: {extra}"
 
 
-def coordinates_given(args: Dict[str, Any], history: List[Dict[str, str]]) -> bool:
-    """True if the user typed these coordinates, rather than the model supplying them."""
-    typed = " ".join(
-        m["content"] for m in history
+ASK_COORDINATES = (
+    "To check the weather, I need the latitude and longitude, not just a place name. "
+    "For example: 48.8566, 2.3522"
+)
+
+
+def takes_coordinates(tool) -> bool:
+    """True if the tool has lat and lon inputs; a custom weather tool may take a city instead."""
+    inputs = ((tool.inputSchema if tool else None) or {}).get("properties", {})
+    return "lat" in inputs and "lon" in inputs
+
+
+def find_coordinates(text: str) -> List[Tuple[float, float]]:
+    """
+    Find (lat, lon) pairs in the text, keeping their order and signs:
+    "40.7, -74.0", "40.7 N, 74.0 W" or "lat 40.7, lon -74.0".
+    """
+    text = text.replace("−", "-").replace("–", "-")
+    number = r"([-+]?\d+(?:\.\d+)?)(?:\s*°)?(?:\s*([NSEW])\b)?"
+    label = r"\b(?:%s)\b(?:\s+(?:is|of))?\W*?" + number
+
+    def value(digits: str, direction: str) -> float:
+        if direction:
+            return abs(float(digits)) * (-1 if direction.upper() in "SW" else 1)
+        return float(digits)
+
+    lat = re.search(label % "lat|latitude", text, re.IGNORECASE)
+    lon = re.search(label % "lon|lng|long|longitude", text, re.IGNORECASE)
+    if lat and lon:
+        pairs = [(value(*lat.groups()), value(*lon.groups()))]
+    else:
+        pairs = []
+        separator = r"(?:\s*[,;/]\s*|\s+and\s+|\s+)"
+        # the lookahead lets pairs overlap, so a stray number before them does no harm
+        for m in re.finditer(rf"(?<![\w.+-])(?={number}{separator}{number})", text, re.IGNORECASE):
+            first, second = value(m[1], m[2]), value(m[3], m[4])
+            if (m[2] or "").upper() in ("E", "W") and (m[4] or "").upper() in ("N", "S"):
+                first, second = second, first  # "74.0 W, 40.7 N"
+            pairs.append((first, second))
+    return [(la, lo) for la, lo in pairs if abs(la) <= 90 and abs(lo) <= 180]
+
+
+def typed_coordinates(history: List[Dict[str, str]]) -> List[Tuple[float, float]]:
+    """All coordinates the user typed, leaving out tool results."""
+    return [
+        pair for m in history
         if m["role"] == "user" and not m["content"].startswith("Tool `")
-    )
-    numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", typed)]
+        for pair in find_coordinates(m["content"])
+    ]
+
+
+def coordinates_given(args: Dict[str, Any], history: List[Dict[str, str]]) -> bool:
+    """True if the user typed this exact pair, rather than the model supplying or changing it."""
     try:
-        # abs() because "74.0 W" is typed without a minus sign
-        wanted = [abs(float(args["lat"])), abs(float(args["lon"]))]
+        lat, lon = float(args["lat"]), float(args["lon"])
     except (KeyError, TypeError, ValueError):
         return False
-    return all(any(abs(w - n) < 0.01 for n in numbers) for w in wanted)
+    return any(
+        abs(lat - typed_lat) < 0.01 and abs(lon - typed_lon) < 0.01
+        for typed_lat, typed_lon in typed_coordinates(history)
+    )
 
 
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -324,12 +372,18 @@ def expected_tools(text: str) -> List[str]:
     """
     t = text.lower()
     expected = []
-    # Weather needs coordinates; without them the model should ask for them.
-    if re.search(r"\b(weather|temperature|forecast)\b", t) and re.search(
-        r"-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?", t
+    # "a book about the weather" is not a request for the weather
+    not_topic = re.sub(r"\b(books?|novels?|jokes?|trivia|quiz)\b[^.?!,]*\babout (the )?weather\b", "", t)
+    if re.search(
+        r"\b(weather|temperature|forecast|raining|snowing|how (hot|cold|warm)"
+        r"|(is|will) it (be )?(rain|snow|sunny|hot|cold|warm|windy|cloudy))\b", not_topic
     ):
         expected.append("get_weather")
-    if re.search(r"\bbooks?\b", t):
+    if re.search(
+        r"\b(books?|novels?|novellas?|(good|great) reads?"
+        r"|reading (list|ideas?|suggestions?|recommendations?)"
+        r"|(something|anything|what)( \w+){0,3} to read|(should|can|could) i read)\b", t
+    ):
         expected.append("book_recs")
     if re.search(r"\bjokes?\b", t):
         expected.append("random_joke")
@@ -348,7 +402,7 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
                    state: Optional[Dict[str, Any]] = None) -> str:
     """
     Handle one user message and always return an answer to show.
-    state carries the open trivia question from one message to the next.
+    state carries an open trivia or weather question from one message to the next.
     """
     state = {} if state is None else state
 
@@ -360,14 +414,20 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
             history.append({"role": "assistant", "content": verdict})
             return verdict
 
-    # "48.85, 2.35" answers the agent's own question, so keep the day asked about before it
-    weather_question = user
-    if not re.search(r"[a-z]{3}", user.lower()):
-        earlier = [m["content"] for m in history
-                   if m["role"] == "user" and not m["content"].startswith(("Tool `", "You "))]
-        weather_question = " ".join([*earlier[-1:], user])
-
     history.append({"role": "user", "content": user})
+    expected = expected_tools(user)
+
+    # "48.85, 2.35" answers the agent's own question, so go back to what was asked before it
+    weather_question = user
+    if state.get("weather_question") and find_coordinates(user):
+        weather_question = f"{state.pop('weather_question')} {user}"
+        if "get_weather" not in expected:
+            expected.append("get_weather")
+
+    expected = [t for t in expected if t in tool_index]
+    needs_coordinates = takes_coordinates(tool_index.get("get_weather"))
+    weather_asked = "get_weather" in expected
+    only_weather = expected == ["get_weather"]
 
     seen_calls = set()
     called_tools = set()  # includes calls that failed
@@ -375,7 +435,10 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
     book_result = ""
     weather_result = ""
     new_quiz = None
-    pending = [t for t in expected_tools(user) if t in tool_index]
+    pending = list(expected)
+    if weather_asked and needs_coordinates and not typed_coordinates(history):
+        pending.remove("get_weather")  # a reminder to call it would only invite a guess
+    corrected = False
     all_actions = [*tool_index, "final"]
     actions = all_actions
     reminded_for: List[str] = []
@@ -413,11 +476,24 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
             "content": json.dumps({"action": tname, "args": args}),
         })
 
-        if tname == "get_weather" and not coordinates_given(args, history):
+        if tname == "get_weather" and needs_coordinates and not coordinates_given(args, history):
+            weather_asked = True  # its answer may now contain made-up weather
+            typed = find_coordinates(user)
+            if typed and not corrected:
+                corrected = True
+                pairs = " or ".join(f"lat {lat}, lon {lon}" for lat, lon in typed)
+                history.append({"role": "user", "content": (
+                    f"Tool `get_weather` was not run, because the user typed {pairs}. "
+                    "Call it again with exactly those values."
+                )})
+                continue
+            if only_weather:
+                answer = ""  # replaced below
+                break
             # The model guesses these despite the prompt, so allow only a reply next.
             history.append({"role": "user", "content": (
                 "Tool `get_weather` was not run, because the user has not given coordinates. "
-                "Ask the user for the latitude and longitude."
+                "Do not mention the weather."
             )})
             actions = ["final"]
             continue
@@ -480,6 +556,20 @@ async def run_turn(session, tool_index, history: List[Dict[str, str]], user: str
 
     if weather_result:
         answer += weather_day_note(weather_question, weather_result)
+
+    if weather_asked and needs_coordinates and not weather_result:
+        # Nothing was looked up, so any weather in the answer is made up.
+        if find_coordinates(user):
+            message = "I couldn't look up the weather for those coordinates. Please check them and try again."
+        else:
+            message = ASK_COORDINATES
+            state["weather_question"] = user
+        if only_weather and called_tools <= {"get_weather"}:
+            answer = message
+        else:
+            answer += f"\n⚠️ Ignore any weather above, as it was not looked up. {message}"
+        if "get_weather" in pending:
+            pending.remove("get_weather")
 
     if new_quiz:
         state["quiz"] = new_quiz

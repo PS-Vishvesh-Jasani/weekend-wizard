@@ -165,7 +165,7 @@ python -m unittest -v
 4. Steps 2 and 3 repeat, for up to 12 model steps
 5. If the LLM tries to answer without calling a tool the request clearly needs, it is sent back to call it
 6. The LLM checks its final answer against all tool results before it is shown
-7. Code blocks weather lookups with coordinates the user did not type, so the LLM has to ask for them
+7. If the weather tool takes `lat` and `lon`, code only runs it with the exact pair the user typed, and asks for coordinates if there are none
 8. Code adds back any image link or requested book the LLM left out, and says so if you asked for another day's weather
 9. For trivia, code shows the question and marks the guess; the LLM never sees either
 
